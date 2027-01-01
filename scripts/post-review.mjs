@@ -1,5 +1,7 @@
 // Publish OpenCodeReview JSON findings as a native GitHub PR Review and update
-// the associated GitHub Check Run. Supports silent logging mode for private
+// the associated GitHub Check Run. Follows official OpenCodeReview defaults
+// (no custom severity rubric, no artificial nit caps or round-based suppression,
+// no post-hoc path dropping). Supports silent logging mode for private
 // repositories executed on a public GitHub Actions runner.
 
 import fs from 'node:fs';
@@ -8,27 +10,11 @@ import path from 'node:path';
 export const DEFAULT_API = 'https://api.github.com';
 export const MARKER = '<!-- ocr-summary -->';
 export const CHECKPOINT_PREFIX = '<!-- ocr-checkpoint:';
-const CHECKPOINT_LINE_RE = /^<!--\s*ocr-checkpoint:[^>]*-->\s*$/gm;
-export const ROUND_RE = /<!--\s*ocr-round:\s*(\d+)\s*-->/;
-const CARRIED_MARKER = '<!-- ocr-carried -->';
-const CARRIED_LINE_RE = /^<!-- ocr-carried -->.*$\n?/gm;
 export const SKIP_TEXT = 'No reviewable code changes';
 const MAX_DETAILS = 10;
+const BATCH_SIZE = 50;
 
 const SEVERITY_RANK = { critical: 4, high: 3, medium: 2, low: 1 };
-const DEFAULT_SKIP = [
-  String.raw`(^|/)(node_modules|vendor|dist|build|out|target|\.venv|venv|__pycache__)/`,
-  String.raw`(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|uv\.lock|Pipfile\.lock|go\.sum|Cargo\.lock|composer\.lock|Gemfile\.lock)$`,
-  String.raw`\.(min\.js|min\.css|map|pb\.go|generated\.(go|ts|js))$`,
-  String.raw`(^|/)\.?generated/`,
-];
-
-const DEFAULT_RUBRIC = [
-  'Severity rubric (applies to every finding).',
-  'Use severity high or critical only for a defect you can demonstrate: name the concrete input, state or call sequence that triggers it, state the wrong result it produces (a wrong value, crash, hang, data loss or security exposure), and quote the code path that produces it in backticks.',
-  'A finding that lacks any of the three is severity medium or low. So are style, naming, duplication, comments and documentation, test structure, missing tests, and risks phrased as could, might or consider.',
-  'When unsure, choose medium.',
-].join(' ');
 
 export const BACKGROUND_LIMIT = 2000;
 
@@ -44,27 +30,32 @@ export function buildBackground({ title, body } = {}, limit = BACKGROUND_LIMIT) 
   return `${(boundary > 0 ? cut.slice(0, boundary) : cut).trimEnd()}…`;
 }
 
-export function prepareRuleFile({ baseRule = { rules: [] }, env = process.env, outPath } = {}) {
-  const base = baseRule && typeof baseRule === 'object' ? baseRule : { rules: [] };
-  const rubricSetting = String(env.OCR_SEVERITY_RUBRIC ?? 'true').trim();
-  const rubric = /^(false|0|no)$/i.test(rubricSetting)
-    ? ''
-    : (/^(true|1|yes)$/i.test(rubricSetting) ? DEFAULT_RUBRIC : rubricSetting);
-  const shared = [rubric, String(env.OCR_INSTRUCTION || '').trim()].filter(Boolean).join('\n\n');
-  const rules = (Array.isArray(base.rules) ? base.rules : []).map((entry) => (
-    shared && entry && typeof entry === 'object'
-      ? { ...entry, rule: [entry.rule, shared].filter(Boolean).join('\n\n') }
-      : entry
-  ));
-  if (shared) {
-    rules.push({ path: '**', merge_system_rule: true, rule: shared });
-  }
+// Build an override rule file ONLY when a per-comment `/tsuki-review <instruction>`
+// or explicit global `OCR_INCLUDE` / `OCR_EXCLUDE` override is supplied.
+// Otherwise returns null so `ocr review` natively resolves `.opencodereview/rule.json`
+// and its built-in language rules untouched.
+export function prepareRuleOverlay({ baseRule = null, env = process.env, outPath } = {}) {
+  const instruction = String(env.OCR_INSTRUCTION || '').trim();
   const patterns = (name) => String(env[name] || '')
     .split(',')
     .map((value) => value.trim())
     .filter(Boolean);
   const include = patterns('OCR_INCLUDE');
   const exclude = patterns('OCR_EXCLUDE');
+
+  if (!instruction && include.length === 0 && exclude.length === 0) {
+    return null;
+  }
+
+  const base = baseRule && typeof baseRule === 'object' ? baseRule : { rules: [] };
+  const rules = (Array.isArray(base.rules) ? base.rules : []).map((entry) => (
+    instruction && entry && typeof entry === 'object'
+      ? { ...entry, rule: [entry.rule, instruction].filter(Boolean).join('\n\n') }
+      : entry
+  ));
+  if (instruction) {
+    rules.push({ path: '**/*', merge_system_rule: true, rule: instruction });
+  }
   const merged = { ...base, rules };
   if (include.length > 0) {
     merged.include = [...new Set([...(Array.isArray(base.include) ? base.include : []), ...include])];
@@ -98,78 +89,49 @@ export function readSourceAtHead(filePath, { workdir } = {}) {
 export const severityRank = (severity) =>
   SEVERITY_RANK[String(severity || '').toLowerCase()] ?? 0;
 
-export const severityPrefix = (severity) => {
-  const rank = severityRank(severity);
-  if (rank >= 3) return 'Important — ';
-  if (rank >= 1) return 'Nit — ';
-  return '';
+export const formatBadge = (finding) => {
+  const sev = String(finding.severity || '').trim().toLowerCase();
+  const cat = String(finding.category || '').trim().toLowerCase();
+  const tags = [sev, cat].filter(Boolean);
+  return tags.length > 0 ? `**[${tags.join(' · ')}]** ` : '';
 };
 
-export const shouldSkipPath = (filePath, patterns = DEFAULT_SKIP) =>
-  patterns.some((pattern) => new RegExp(pattern).test(String(filePath)));
-
-const findingKey = (finding) =>
-  `${finding.path}|${finding.category || ''}|${String(
-    finding.existing_code || finding.content || '',
-  ).trim().slice(0, 120)}`;
-
-export const dedupeFindings = (findings) => {
-  const seen = new Map();
-  for (const finding of findings) {
-    const key = findingKey(finding);
-    const previous = seen.get(key);
-    if (!previous || severityRank(finding.severity) > severityRank(previous.severity)) {
-      seen.set(key, finding);
-    }
-  }
-  return [...seen.values()];
-};
-
-export const quotesCode = (finding) =>
-  /`[^`\n]+`/.test(String(finding?.content || finding?.message || ''));
-
-export const demoteUnquoted = (findings) => findings.map((finding) => (
-  finding && severityRank(finding.severity) >= 3 && !quotesCode(finding)
-    ? { ...finding, severity: 'medium', demoted_from: finding.severity }
-    : finding
-));
-
-export const normalizeFindings = (
+export const partitionFindings = (
   findings,
   {
-    maxNits = 3,
-    skipPatterns = DEFAULT_SKIP,
     routeSeverityBelow = '',
     routeCategories = [],
-    demote = false,
   } = {},
 ) => {
-  const relevant = (demote ? demoteUnquoted(findings) : findings).filter(
-    (finding) => finding && finding.path && !shouldSkipPath(finding.path, skipPatterns),
-  );
-  const unique = dedupeFindings(relevant).sort(
-    (a, b) => severityRank(b.severity) - severityRank(a.severity),
-  );
+  const valid = (Array.isArray(findings) ? findings : [])
+    .filter((finding) => finding && finding.path)
+    .sort((a, b) => severityRank(b.severity) - severityRank(a.severity));
+
   const threshold = severityRank(routeSeverityBelow);
   const categories = new Set(
     (routeCategories || []).map((value) => String(value).trim().toLowerCase()).filter(Boolean),
   );
-  const routed = (finding) => {
+  const isRouted = (finding) => {
     const rank = severityRank(finding.severity);
     if (threshold > 0 && rank > 0 && rank <= threshold) return true;
     return categories.has(String(finding.category || '').trim().toLowerCase());
   };
-  const keepInline = unique.filter((finding) => !routed(finding));
-  const important = keepInline.filter((finding) => severityRank(finding.severity) >= 3);
-  const nits = keepInline.filter((finding) => severityRank(finding.severity) < 3);
-  return {
-    inline: [...important, ...nits.slice(0, maxNits)],
-    deferred: [...nits.slice(maxNits), ...unique.filter(routed)],
-  };
+
+  const inline = [];
+  const summaryOnly = [];
+  for (const finding of valid) {
+    const hasLine = Number(finding.start_line) >= 1 || Number(finding.end_line) >= 1;
+    if (!hasLine || isRouted(finding)) {
+      summaryOnly.push(finding);
+    } else {
+      inline.push(finding);
+    }
+  }
+  return { inline, summaryOnly };
 };
 
 export const commentBody = (finding) => {
-  const text = `${severityPrefix(finding.severity)}${String(
+  const text = `${formatBadge(finding)}${String(
     finding.content || finding.message || '',
   ).trim()}`;
   const suggestion = finding.suggestion_code
@@ -214,16 +176,8 @@ export const overlaps = (a, b) => {
 export const filterIncremental = (comments, existing) =>
   comments.filter((comment) => !existing.some((previous) => overlaps(comment, previous)));
 
-export const previousRound = (body) => {
-  const text = String(body || '');
-  if (!text.includes(MARKER)) return 0;
-  const match = ROUND_RE.exec(text);
-  if (match) return Number(match[1]);
-  return text.includes(SKIP_TEXT) ? 0 : 1;
-};
-
 export const buildSummary = ({
-  data, posted, total, failed, deferred, checkpoint, round = 0, nitsSummaryOnly = false,
+  data, posted, total, unplaced, summaryOnly, checkpoint,
 }) => {
   const summary = data.summary || {};
   const model = data.llm?.model || '';
@@ -235,16 +189,16 @@ export const buildSummary = ({
   ];
   if (skipped) {
     lines.push(
-      `${SKIP_TEXT} — this PR only touches docs, generated files, `
-      + 'or file types Tsuki does not review.',
+      `${SKIP_TEXT} — this PR only touches files outside the configured review selection.`,
     );
-  } else if (data.message) {
+  } else if (data.message && total === 0) {
     lines.push(String(data.message));
   } else {
     lines.push(
       `Reviewed ${summary.files_reviewed ?? '?'} file(s): **${total}** finding(s)`
-      + ` (${posted} inline${failed.length ? `, ${failed.length} in this summary` : ''}`
-      + `${deferred.length ? `, ${deferred.length} additional in this summary` : ''}).`,
+      + ` (${posted} inline`
+      + `${unplaced.length ? `, ${unplaced.length} could not be anchored inline` : ''}`
+      + `${summaryOnly.length ? `, ${summaryOnly.length} in summary` : ''}).`,
     );
   }
   if (model && !skipped) {
@@ -281,45 +235,27 @@ export const buildSummary = ({
     }
     lines.push('', '</details>');
   }
-  if (failed.length > 0) {
-    lines.push('', '<details><summary>Findings the reviewer could not place inline</summary>', '');
-    for (const item of failed) {
+  if (unplaced.length > 0) {
+    lines.push('', '<details><summary>Findings outside diff lines</summary>', '');
+    for (const item of unplaced) {
       lines.push(`- \`${item.path}:${item.line}\` — ${item.body.split('\n')[0]}`);
     }
     lines.push('', '</details>');
   }
-  if (deferred.length > 0) {
-    const title = nitsSummaryOnly
-      ? 'Nits (listed here only: inline threads are opened for nits on the first review)'
-      : 'Additional findings';
-    lines.push('', `<details><summary>${title}</summary>`, '');
-    for (const finding of deferred) {
+  if (summaryOnly.length > 0) {
+    lines.push('', '<details><summary>Summary findings</summary>', '');
+    for (const finding of summaryOnly) {
+      const loc = finding.start_line ? `:${finding.start_line}` : '';
       lines.push(
-        `- \`${finding.path}\` — ${String(finding.content || finding.message || '').trim()}`,
+        `- \`${finding.path}${loc}\` — ${formatBadge(finding)}${String(finding.content || finding.message || '').trim()}`,
       );
     }
     lines.push('', '</details>');
   }
-  if (round > 0) lines.push('', `<!-- ocr-round: ${round} -->`);
   if (checkpoint?.head && checkpoint?.base) {
     lines.push('', `${CHECKPOINT_PREFIX} ${checkpoint.head} base=${checkpoint.base} -->`);
   }
   return lines.join('\n');
-};
-
-export const carryForwardSummary = (body, { head, base, previousHead }) => {
-  const short = (sha) => String(sha || '').slice(0, 7);
-  const note = `${CARRIED_MARKER} _Rebased, patch unchanged; previous review carried forward_`
-    + ` (\`${short(previousHead)}\` → \`${short(head)}\`, base \`${short(base)}\`).`;
-  const lines = String(body || '')
-    .replace(CHECKPOINT_LINE_RE, '')
-    .replace(CARRIED_LINE_RE, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trimEnd()
-    .split('\n');
-  const header = lines.findIndex((line) => line.startsWith('### '));
-  lines.splice(header >= 0 ? header + 1 : lines.length, 0, '', note);
-  return `${lines.join('\n').replace(/\n{3,}/g, '\n\n')}\n\n${CHECKPOINT_PREFIX} ${head} base=${base} -->`;
 };
 
 const isTransientTransportError = (err) => {
@@ -365,19 +301,6 @@ export const apiRequest = async (api, token, reqPath, opts = {}) => {
   throw lastErr;
 };
 
-export const findSticky = async (api, token, repo, pr) => {
-  let latest = null;
-  for (let page = 1; ; page++) {
-    const reviews = await apiRequest(api, token, `/repos/${repo}/pulls/${pr}/reviews?per_page=100&page=${page}`);
-    for (const review of reviews) {
-      if (review.user?.login === 'tsukiassistant[bot]' && review.body?.startsWith(MARKER)) {
-        latest = review;
-      }
-    }
-    if (reviews.length < 100) return latest;
-  }
-};
-
 const existingComments = async (api, token, repo, pr) => {
   const list = await apiRequest(api, token, `/repos/${repo}/pulls/${pr}/comments?per_page=100`);
   return (list || []).filter((comment) => comment.user?.login === 'tsukiassistant[bot]');
@@ -414,24 +337,64 @@ export async function publish({ api, token, repo, pr, sha, inline, summary }) {
   if (current.head.sha !== sha || current.state !== 'open') {
     throw Error('PR closed or head changed');
   }
-  const post = (comments) => apiRequest(api, token, `${prPath}/reviews`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      commit_id: sha,
-      event: 'COMMENT',
-      body: summary(comments.length),
-      comments,
-    }),
-  });
-  try {
-    await post(inline);
-    return inline.length;
-  } catch (err) {
-    if (err.status !== 422 || !inline.length) throw err;
-    await post([]);
+
+  const batches = [];
+  for (let i = 0; i < inline.length; i += BATCH_SIZE) {
+    batches.push(inline.slice(i, i + BATCH_SIZE));
+  }
+
+  if (batches.length === 0) {
+    await apiRequest(api, token, `${prPath}/reviews`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        commit_id: sha,
+        event: 'COMMENT',
+        body: summary(0, []),
+        comments: [],
+      }),
+    });
     return 0;
   }
+
+  // Post additional overflow batches (>50 inline comments) first, and attach
+  // the summary body to the final review batch so the count reflects exact
+  // inline placement.
+  let posted = 0;
+  const unplaced = [];
+  for (let idx = 0; idx < batches.length; idx++) {
+    const batch = batches[idx];
+    const isLast = idx === batches.length - 1;
+    try {
+      await apiRequest(api, token, `${prPath}/reviews`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          commit_id: sha,
+          event: 'COMMENT',
+          body: isLast ? summary(posted + batch.length, unplaced) : '',
+          comments: batch,
+        }),
+      });
+      posted += batch.length;
+    } catch (err) {
+      if (err.status !== 422) throw err;
+      unplaced.push(...batch);
+      if (isLast) {
+        await apiRequest(api, token, `${prPath}/reviews`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            commit_id: sha,
+            event: 'COMMENT',
+            body: summary(posted, unplaced),
+            comments: [],
+          }),
+        });
+      }
+    }
+  }
+  return posted;
 }
 
 export async function ensureCheckRun({
@@ -509,53 +472,14 @@ const flag = (env, name, fallback = true) => {
   return value !== 'false' && value !== '0' && value !== 'no';
 };
 
-export async function publishCarryForward({
-  api = DEFAULT_API, token, repo, pr, head, base, previousHead, checkRunId, silent = false,
-}) {
-  const sticky = await findSticky(api, token, repo, pr);
-  if (!sticky) return false;
-  const carriedBody = carryForwardSummary(sticky.body, { head, base, previousHead });
-  await publish({
-    api,
-    token,
-    repo,
-    pr,
-    sha: head,
-    inline: [],
-    summary: () => carriedBody,
-  });
-  await completeCheckRun({
-    api,
-    token,
-    repo,
-    checkRunId,
-    conclusion: 'success',
-    title: 'Previous review carried forward (unchanged rebase)',
-    summary: carriedBody,
-    silent,
-  });
-  return true;
-}
-
 export async function publishReviewResult({
   api = DEFAULT_API, token, repo, pr, sha, baseSha, reviewedHead, workdir,
   data, checkRunId, env = process.env, silent = false,
 }) {
   const findings = Array.isArray(data.comments) ? data.comments : [];
-  let sticky = null;
-  try {
-    sticky = await findSticky(api, token, repo, pr);
-  } catch (err) {
-    if (!silent) console.error(`sticky lookup failed (${err.message})`);
-  }
-  const prior = previousRound(sticky?.body);
   const skipped = /no items were selected/i.test(String(data.message || ''));
-  const round = skipped ? prior : prior + 1;
-  const nitsSummaryOnly = prior >= 1 && flag(env, 'OCR_NITS_FIRST_ROUND_ONLY', true);
 
-  const { inline: selected, deferred } = normalizeFindings(findings, {
-    maxNits: nitsSummaryOnly ? 0 : Number(env.OCR_MAX_NITS || 3),
-    demote: flag(env, 'OCR_DEMOTE_UNQUOTED_IMPORTANT', false),
+  const { inline: selected, summaryOnly } = partitionFindings(findings, {
     routeSeverityBelow: env.OCR_ROUTE_SEVERITY_BELOW || '',
     routeCategories: String(env.OCR_ROUTE_CATEGORIES || '')
       .split(',')
@@ -567,22 +491,14 @@ export async function publishReviewResult({
     throw Error('Review head mismatch');
   }
 
-  const candidates = [];
-  for (const finding of [...selected, ...deferred]) {
+  const validatedInline = selected.map((finding) => {
     const source = finding.suggestion_code && finding.path
       ? readSourceAtHead(finding.path, { workdir })
       : undefined;
-    const fix = safeFix(finding, source);
-    if (fix && deferred.includes(finding)) {
-      deferred.splice(deferred.indexOf(finding), 1);
-      selected.push(finding);
-    }
-    if (selected.includes(finding)) {
-      candidates.push({ ...finding, suggestion_code: fix });
-    }
-  }
+    return { ...finding, suggestion_code: safeFix(finding, source) };
+  });
 
-  let inline = toInlineComments(candidates);
+  let inline = toInlineComments(validatedInline);
   if (flag(env, 'OCR_INCREMENTAL', true)) {
     try {
       const botComments = await existingComments(api, token, repo, pr);
@@ -605,17 +521,15 @@ export async function publishReviewResult({
     repo,
     pr,
     sha,
-    inline: inline.slice(0, 50),
-    summary: (count) => {
+    inline,
+    summary: (count, unplaced = []) => {
       renderedSummary = buildSummary({
         data,
         posted: count,
         total: findings.length,
-        failed: inline.slice(count),
-        deferred,
+        unplaced,
+        summaryOnly,
         checkpoint,
-        round,
-        nitsSummaryOnly,
       });
       return renderedSummary;
     },

@@ -2,11 +2,11 @@
 //
 // Decrypts the AES-256-GCM dispatch envelope, mints a single-repository
 // TsukiAssistant installation token, clones the target PR on GitHub's runner,
-// executes OpenCodeReview through a local SSE-to-JSON streaming adapter, and
-// publishes the native PR Review + Check Run. When the target repository is
-// private, all sensitive identifiers are masked and console output is silenced
-// so public Actions logs reveal zero private repository names, paths, diffs,
-// or review comments.
+// executes official OpenCodeReview through a local SSE-to-JSON streaming
+// adapter, and publishes the native PR Review + Check Run. When the target
+// repository is private, all sensitive identifiers are masked and console
+// output is silenced so public Actions logs reveal zero private repository
+// names, paths, diffs, or review comments.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -22,8 +22,7 @@ import {
   buildBackground,
   completeCheckRun,
   ensureCheckRun,
-  prepareRuleFile,
-  publishCarryForward,
+  prepareRuleOverlay,
   publishReviewResult,
 } from './post-review.mjs';
 
@@ -112,21 +111,29 @@ const runProcessAsync = (cmd, args, { cwd, env, maxBytes = 16 * 1024 * 1024 }) =
     });
   });
 
-const computePatchId = (cwd, baseSha, headSha) => {
-  const diff = spawnSync('git', ['diff', '--no-color', '--no-ext-diff', `${baseSha}...${headSha}`], {
-    cwd,
-    maxBuffer: 32 * 1024 * 1024,
+// Ensure `.opencodereview/rule.json` in the checked-out PR worktree always
+// matches the trusted `base` branch (never untrusted PR head edits).
+const pinTrustedBaseRule = (workdir, baseRef) => {
+  const repoRuleDir = path.join(workdir, '.opencodereview');
+  const repoRulePath = path.join(repoRuleDir, 'rule.json');
+  const showRule = spawnSync('git', ['show', `origin/${baseRef}:.opencodereview/rule.json`], {
+    cwd: workdir,
+    encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
   });
-  if (diff.status !== 0 || !diff.stdout || diff.stdout.length === 0) return '';
-  const patch = spawnSync('git', ['patch-id', '--stable'], {
-    cwd,
-    input: diff.stdout,
-    encoding: 'utf8',
-    stdio: ['pipe', 'pipe', 'ignore'],
-  });
-  if (patch.status !== 0 || !patch.stdout) return '';
-  return String(patch.stdout).trim().split(/\s+/)[0] || '';
+  if (showRule.status === 0 && showRule.stdout) {
+    fs.mkdirSync(repoRuleDir, { recursive: true });
+    fs.writeFileSync(repoRulePath, showRule.stdout);
+    try {
+      return JSON.parse(showRule.stdout);
+    } catch {
+      return null;
+    }
+  }
+  if (fs.existsSync(repoRulePath)) {
+    fs.unlinkSync(repoRulePath);
+  }
+  return null;
 };
 
 export async function runDispatch({
@@ -282,31 +289,6 @@ export async function runDispatch({
     const baseSha = runGit(workdir, ['rev-parse', `origin/${base}`], [token]).trim();
     const reviewedHead = runGit(workdir, ['rev-parse', `refs/remotes/origin/pr-${pr}`], [token]).trim();
 
-    if (String(env.OCR_SKIP_UNCHANGED_REBASE || 'true') !== 'false'
-        && checkpoint?.head && checkpoint?.base
-        && reviewedHead === head && checkpoint.head !== reviewedHead
-        && ensureCommit(checkpoint.head) && ensureCommit(checkpoint.base)) {
-      const oldPatch = computePatchId(workdir, checkpoint.base, checkpoint.head);
-      const newPatch = computePatchId(workdir, baseSha, reviewedHead);
-      if (newPatch && oldPatch === newPatch) {
-        const carried = await publishCarryForward({
-          api,
-          token,
-          repo,
-          pr,
-          head: reviewedHead,
-          base: baseSha,
-          previousHead: checkpoint.head,
-          checkRunId: activeCheckId,
-          silent,
-        });
-        if (carried) {
-          say('[tsuki] completed (carried forward unchanged rebase)');
-          return { status: 'carried' };
-        }
-      }
-    }
-
     let fromRef = `origin/${base}`;
     if (checkpoint?.head && checkpoint?.base && baseSha === checkpoint.base && reviewedHead === head) {
       const isAncestor = spawnSync('git', ['merge-base', '--is-ancestor', checkpoint.head, reviewedHead], {
@@ -316,22 +298,12 @@ export async function runDispatch({
       if (isAncestor) fromRef = checkpoint.head;
     }
 
-    let baseRule = { rules: [] };
-    const showRule = spawnSync('git', ['show', `origin/${base}:.opencodereview/rule.json`], {
-      cwd: workdir,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    if (showRule.status === 0 && showRule.stdout) {
-      try {
-        baseRule = JSON.parse(showRule.stdout);
-      } catch { /* ignore invalid base rule.json */ }
-    }
-    const rulePath = path.join(scratchRoot, 'rule.json');
-    prepareRuleFile({
+    const baseRule = pinTrustedBaseRule(workdir, base);
+    const ruleOverlayPath = path.join(scratchRoot, 'rule-overlay.json');
+    const ruleOverlay = prepareRuleOverlay({
       baseRule,
       env: { ...env, OCR_INSTRUCTION: instruction || '' },
-      outPath: rulePath,
+      outPath: ruleOverlayPath,
     });
 
     const ocrHome = path.join(scratchRoot, 'ocr-home');
@@ -374,8 +346,8 @@ export async function runDispatch({
       '--audience', 'agent',
       '--output', resultPath,
       '--concurrency', String(env.OCR_CONCURRENCY || '2'),
-      '--rule', rulePath,
     ];
+    if (ruleOverlay) reviewArgs.push('--rule', ruleOverlayPath);
     const background = buildBackground({ title: prData.title, body: prData.body });
     if (background) reviewArgs.push('--background', background);
     if (env.OCR_EFFORT) reviewArgs.push('--effort', env.OCR_EFFORT);

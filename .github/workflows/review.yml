@@ -66,8 +66,9 @@ jobs:
           OCR_CONCURRENCY: ${{ vars.OCR_CONCURRENCY || '2' }}
           OCR_EFFORT: ${{ vars.OCR_EFFORT || 'medium' }}
           OCR_MAX_TOKENS_BUDGET: ${{ vars.OCR_MAX_TOKENS_BUDGET || '' }}
-          OCR_MAX_NITS: ${{ vars.OCR_MAX_NITS || '3' }}
           OCR_LLM_TIMEOUT: ${{ vars.OCR_LLM_TIMEOUT || '600' }}
-          OCR_EXCLUDE: '**/*.pem,**/*.key,**/.env,**/.env.*,**/*.sops.*,**/secret.yaml,**/secrets.yaml'
-          OCR_ROUTE_SEVERITY_BELOW: 'low'
+          OCR_ROUTE_SEVERITY_BELOW: ${{ vars.OCR_ROUTE_SEVERITY_BELOW || '' }}
+          OCR_ROUTE_CATEGORIES: ${{ vars.OCR_ROUTE_CATEGORIES || '' }}
+          OCR_INCLUDE: ${{ vars.OCR_INCLUDE || '' }}
+          OCR_EXCLUDE: ${{ vars.OCR_EXCLUDE || '' }}
         run: node scripts/run-dispatch.mjs

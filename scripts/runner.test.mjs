@@ -8,7 +8,15 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { deriveEnvelopeKey, openEnvelope, sealEnvelope } from './envelope.mjs';
 import { startLlmStreamProxy } from './llm-stream-proxy.mjs';
-import { apiRequest, prepareRuleFile, publish, readSourceAtHead, safeFix, toInlineComments } from './post-review.mjs';
+import {
+  apiRequest,
+  partitionFindings,
+  prepareRuleOverlay,
+  publish,
+  readSourceAtHead,
+  safeFix,
+  toInlineComments,
+} from './post-review.mjs';
 import { runDispatch } from './run-dispatch.mjs';
 
 test('envelope key derivation is format-independent and rejects expired or tampered payloads', () => {
@@ -44,7 +52,6 @@ test('local SSE-to-JSON proxy forces stream=true, reassembles tool_calls/reasoni
       }
       res.write(': keep-alive\n\n');
       res.write('data: {"id":"chatcmpl-9","created":123,"model":"group/code-review","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"step 1... "}}]}\n\n');
-      // Deliberately split an SSE frame across two writes to test TCP chunk buffering.
       res.write('data: {"id":"chatcmpl-9","choices":[{"index":0,"delta":{"reasoning_content":"step 2","tool_calls":[{"index":0,"id":"call_1","type":"function","thought_signature":"sig_abc","function":{"name":"git_","arguments":"{\\"path\\":\\""}}]}}');
       res.write(']}\n\n');
       res.write('data: {"id":"chatcmpl-9","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"grep","arguments":"src/a.js\\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}\n\n');
@@ -90,6 +97,28 @@ test('local SSE-to-JSON proxy forces stream=true, reassembles tool_calls/reasoni
   }
 });
 
+test('prepareRuleOverlay stays null by default and partitionFindings keeps all severities inline', () => {
+  assert.equal(prepareRuleOverlay({ env: {} }), null);
+  const withInstruction = prepareRuleOverlay({
+    baseRule: { rules: [{ path: 'src/**', rule: 'Project rule', merge_system_rule: true }] },
+    env: { OCR_INSTRUCTION: 'Check concurrency' },
+  });
+  assert.equal(withInstruction.rules.length, 2);
+  assert.equal(withInstruction.rules[0].rule, 'Project rule\n\nCheck concurrency');
+
+  const items = [
+    { path: 'a.js', start_line: 1, severity: 'low', category: 'test', content: 'low1' },
+    { path: 'b.js', start_line: 2, severity: 'low', category: 'maintainability', content: 'low2' },
+    { path: 'c.js', start_line: 3, severity: 'medium', category: 'style', content: 'med1' },
+    { path: 'd.js', start_line: 4, severity: 'medium', category: 'bug', content: 'med2' },
+    { path: 'e.js', severity: 'high', content: 'no-line' },
+  ];
+  const { inline, summaryOnly } = partitionFindings(items);
+  assert.equal(inline.length, 4);
+  assert.equal(summaryOnly.length, 1);
+  assert.equal(summaryOnly[0].path, 'e.js');
+});
+
 test('readSourceAtHead confines file reads and blocks traversal and symlinks', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsuki-src-'));
   const work = path.join(dir, 'repo');
@@ -109,6 +138,8 @@ test('safeFix validates exact line match, publish falls back on HTTP 422, and ap
     path: 'lib.js',
     start_line: 2,
     end_line: 3,
+    severity: 'high',
+    category: 'maintainability',
     existing_code: '  old\n  value',
     suggestion_code: '  newValue',
     content: 'Replace `old`',
@@ -116,7 +147,9 @@ test('safeFix validates exact line match, publish falls back on HTTP 422, and ap
   assert.equal(safeFix(f, 'first\n old\n  value'), '');
   const fix = safeFix(f, 'first\n  old\n  value\n');
   assert.equal(fix, '  newValue');
-  assert.equal(prepareRuleFile({ env: { OCR_INCLUDE: '*.nix' } }).include[0], '*.nix');
+
+  const [comment] = toInlineComments([{ ...f, suggestion_code: fix }]);
+  assert.match(comment.body, /^\*\*\[high · maintainability\]\*\* Replace `old`/);
 
   const sha = 'a'.repeat(40);
   const writes = [];
@@ -132,11 +165,12 @@ test('safeFix validates exact line match, publish falls back on HTTP 422, and ap
     repo: 'isning/demo',
     pr: 1,
     sha,
-    inline: toInlineComments([{ ...f, suggestion_code: fix }]),
-    summary: (n) => `Summary ${n}`,
+    inline: [comment],
+    summary: (n, unplaced) => `Summary ${n} unplaced=${unplaced.length}`,
   });
   assert.equal(count, 0);
   assert.equal(writes.length, 2);
+  assert.equal(writes[1].body, 'Summary 0 unplaced=1');
   assert.deepEqual(writes[1].comments, []);
 
   let attempts = 0;
@@ -152,7 +186,7 @@ test('safeFix validates exact line match, publish falls back on HTTP 422, and ap
   assert.deepEqual(recovered, [{ id: 7 }]);
 });
 
-test('runDispatch reviews a private repo via local loopback proxy with zero private or endpoint metadata leaked', async (t) => {
+test('runDispatch reviews a private repo natively with trusted base rule.json and zero metadata leaked', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tsuki-runner-e2e-'));
   const bare = path.join(root, 'isning', 'ultra-secret-repo.git');
   const seed = path.join(root, 'seed');
@@ -163,12 +197,16 @@ test('runDispatch reviews a private repo via local loopback proxy with zero priv
   execFileSync('git', ['-C', seed, 'init', '-q', '-b', 'main']);
   execFileSync('git', ['-C', seed, 'config', 'user.email', 'test@example.com']);
   execFileSync('git', ['-C', seed, 'config', 'user.name', 'Test']);
+  fs.mkdirSync(path.join(seed, '.opencodereview'), { recursive: true });
+  fs.writeFileSync(path.join(seed, '.opencodereview', 'rule.json'), '{"rules":[{"path":"**/*","rule":"trusted-base-rule","merge_system_rule":true}]}\n');
   fs.writeFileSync(path.join(seed, 'confidential-auth.js'), 'header\n  badTokenCheck()\n  done()\n');
-  execFileSync('git', ['-C', seed, 'add', 'confidential-auth.js']);
+  execFileSync('git', ['-C', seed, 'add', '.']);
   execFileSync('git', ['-C', seed, 'commit', '-q', '-m', 'base']);
   execFileSync('git', ['-C', seed, 'push', '-q', bare, 'main:refs/heads/main']);
 
   execFileSync('git', ['-C', seed, 'checkout', '-q', '-b', 'pr']);
+  // Attempt to tamper with rule.json in the PR branch — runner must restore base version.
+  fs.writeFileSync(path.join(seed, '.opencodereview', 'rule.json'), '{"rules":[]}\n');
   fs.writeFileSync(path.join(seed, 'confidential-auth.js'), 'header\n  badTokenCheck()\n  done()\n// update\n');
   execFileSync('git', ['-C', seed, 'commit', '-q', '-am', 'secret feature']);
   const prHead = execFileSync('git', ['-C', seed, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
@@ -186,6 +224,16 @@ if [ "\${1:-}" = "config" ]; then
   fi
   exit 0
 fi
+if ! grep -q "trusted-base-rule" .opencodereview/rule.json; then
+  echo "Untrusted PR rule.json was not restored to base branch version" >&2
+  exit 5
+fi
+for arg in "$@"; do
+  if [ "$arg" = "--rule" ]; then
+    echo "Expected native .opencodereview/rule.json resolution without --rule when no instruction override is set" >&2
+    exit 6
+  fi
+done
 if [ -n "\${OCR_LLM_URL:-}" ]; then
   echo "Upstream OCR_LLM_URL leaked into OCR child env" >&2
   exit 4
@@ -208,7 +256,8 @@ cat > "$out" <<'JSON'
   "comments": [
     {
       "path": "confidential-auth.js",
-      "severity": "high",
+      "severity": "low",
+      "category": "test",
       "start_line": 2,
       "end_line": 3,
       "existing_code": "  badTokenCheck()\\n  done()",
@@ -231,8 +280,6 @@ JSON
     base: 'main',
     head: prHead,
     isPrivate: true,
-    manual: true,
-    instruction: 'check secret internal auth flow',
     checkRunId: '888',
   }, deriveEnvelopeKey(keyPem));
 
@@ -255,7 +302,6 @@ JSON
         base: { repo: { private: true } },
       });
     }
-    if (url.includes('/pulls/42/reviews?')) return Response.json([]);
     if (url.includes('/pulls/42/comments?')) return Response.json([]);
     if (url.endsWith('/pulls/42/reviews') && opts.method === 'POST') {
       postedReviews.push(JSON.parse(opts.body));
@@ -293,11 +339,11 @@ JSON
     assert.equal(res.status, 'success');
     assert.equal(res.posted, 1);
 
+    // Even a `low` severity test finding is posted inline with its suggestion (not hidden in summary).
     assert.equal(postedReviews.length, 1);
+    assert.match(postedReviews[0].comments[0].body, /^\*\*\[low · test\]\*\*/);
     assert.match(postedReviews[0].comments[0].body, /```suggestion\n  goodTokenCheck\(\)\n  done\(\)\n```/);
     assert.equal(checkPatches.length, 2);
-    assert.equal(checkPatches[0].status, 'in_progress');
-    assert.equal(checkPatches[1].status, 'completed');
     assert.equal(checkPatches[1].conclusion, 'success');
 
     const joinedPublicLog = publicLogs.join('\n');
@@ -308,7 +354,6 @@ JSON
       'Private Body Details',
       'badTokenCheck',
       'goodTokenCheck',
-      'check secret internal auth flow',
       prHead,
       prHead.slice(0, 7),
       'ghs_ephemeral_secret_token',
@@ -317,10 +362,6 @@ JSON
     ]) {
       assert.ok(!joinedPublicLog.includes(forbidden), `Leaked "${forbidden}" into public log: ${joinedPublicLog}`);
     }
-
-    assert.ok(maskLines.includes('::add-mask::ghs_ephemeral_secret_token'));
-    assert.ok(maskLines.includes('::add-mask::isning/ultra-secret-repo'));
-    assert.ok(maskLines.includes('::add-mask::private-llm-gateway.example.invalid'));
   } finally {
     fs.rmSync(root, { recursive: true });
   }

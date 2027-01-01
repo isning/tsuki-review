@@ -1,8 +1,7 @@
 # Tsuki Review Runner
 
 Central GitHub Actions runner repository for **Tsuki Review** (`tsukiassistant[bot]`),
-powered by [Alibaba OpenCodeReview](https://github.com/alibaba/open-code-review)
-and adapted from [ocr-bridge](https://github.com/hybridindie/ocr-bridge) (MIT).
+powered by [Alibaba OpenCodeReview](https://github.com/alibaba/open-code-review).
 
 ## How It Works
 
@@ -16,7 +15,10 @@ and adapted from [ocr-bridge](https://github.com/hybridindie/ocr-bridge) (MIT).
    a local loopback SSE-to-JSON streaming adapter against the configured
    OpenAI-compatible endpoint, posts a native GitHub PR Review with one-click
    `suggestion` blocks, and completes the Check Run.
-4. When the target repository is **private**, identifiers are masked with
+4. Repository-level review rules are loaded natively from `<repo>/.opencodereview/rule.json`
+   on the target base branch without non-official severity rubric overrides or
+   artificial nit caps.
+5. When the target repository is **private**, identifiers are masked with
    `::add-mask::` and console logs are silenced so public Actions run logs never
    expose private repository names, file paths, code snippets, or review output.
 
@@ -33,7 +35,8 @@ and adapted from [ocr-bridge](https://github.com/hybridindie/ocr-bridge) (MIT).
 Optional Repository Variables: `OCR_LLM_PROTOCOL` (`openai`),
 `OCR_LLM_EXTRA_BODY` (`{"reasoning_effort":"high"}`), `OCR_LANGUAGE` (`Chinese`),
 `OCR_CONCURRENCY` (`2`), `OCR_EFFORT` (`medium`), `OCR_MAX_TOKENS_BUDGET` (unlimited by default),
-`OCR_MAX_NITS` (`3`), `OCR_LLM_TIMEOUT` (`600`).
+`OCR_LLM_TIMEOUT` (`600`), `OCR_ROUTE_SEVERITY_BELOW` (`""`), `OCR_ROUTE_CATEGORIES` (`""`),
+`OCR_INCLUDE` (`""`), `OCR_EXCLUDE` (`""`).
 
 ## Required GitHub App Permissions (`tsukiassistant`)
 
