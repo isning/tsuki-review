@@ -32,7 +32,7 @@ and adapted from [ocr-bridge](https://github.com/hybridindie/ocr-bridge) (MIT).
 
 Optional Repository Variables: `OCR_LLM_PROTOCOL` (`openai`),
 `OCR_LLM_EXTRA_BODY` (`{"reasoning_effort":"high"}`), `OCR_LANGUAGE` (`Chinese`),
-`OCR_CONCURRENCY` (`2`), `OCR_EFFORT` (`medium`), `OCR_MAX_TOKENS_BUDGET` (`500000`),
+`OCR_CONCURRENCY` (`2`), `OCR_EFFORT` (`medium`), `OCR_MAX_TOKENS_BUDGET` (unlimited by default),
 `OCR_MAX_NITS` (`3`), `OCR_LLM_TIMEOUT` (`600`).
 
 ## Required GitHub App Permissions (`tsukiassistant`)

@@ -380,7 +380,9 @@ export async function runDispatch({
     if (background) reviewArgs.push('--background', background);
     if (env.OCR_EFFORT) reviewArgs.push('--effort', env.OCR_EFFORT);
     if (env.OCR_TASK_TIMEOUT) reviewArgs.push('--timeout', env.OCR_TASK_TIMEOUT);
-    if (env.OCR_MAX_TOKENS_BUDGET) reviewArgs.push('--max-tokens-budget', String(env.OCR_MAX_TOKENS_BUDGET));
+    if (env.OCR_MAX_TOKENS_BUDGET && Number(env.OCR_MAX_TOKENS_BUDGET) > 0) {
+      reviewArgs.push('--max-tokens-budget', String(Number(env.OCR_MAX_TOKENS_BUDGET)));
+    }
     if (env.OCR_MAX_TOKENS) reviewArgs.push('--max-tokens', String(env.OCR_MAX_TOKENS));
     if (env.OCR_MAX_TOOLS) reviewArgs.push('--max-tools', String(env.OCR_MAX_TOOLS));
 

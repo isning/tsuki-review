@@ -65,7 +65,7 @@ jobs:
           OCR_LANGUAGE: ${{ vars.OCR_LANGUAGE || 'Chinese' }}
           OCR_CONCURRENCY: ${{ vars.OCR_CONCURRENCY || '2' }}
           OCR_EFFORT: ${{ vars.OCR_EFFORT || 'medium' }}
-          OCR_MAX_TOKENS_BUDGET: ${{ vars.OCR_MAX_TOKENS_BUDGET || '500000' }}
+          OCR_MAX_TOKENS_BUDGET: ${{ vars.OCR_MAX_TOKENS_BUDGET || '' }}
           OCR_MAX_NITS: ${{ vars.OCR_MAX_NITS || '3' }}
           OCR_LLM_TIMEOUT: ${{ vars.OCR_LLM_TIMEOUT || '600' }}
           OCR_EXCLUDE: '**/*.pem,**/*.key,**/.env,**/.env.*,**/*.sops.*,**/secret.yaml,**/secrets.yaml'
