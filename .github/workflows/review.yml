@@ -1,0 +1,73 @@
+name: Tsuki Review
+run-name: Tsuki Review
+
+on:
+  workflow_dispatch:
+    inputs:
+      envelope:
+        description: AES-256-GCM encrypted Tsuki dispatch envelope
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout runner scripts
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+
+      - name: Cache OpenCodeReview static CLI
+        id: ocr-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4
+        with:
+          path: ~/.cache/tsuki-ocr-cli
+          key: ocr-linux-x64-1.14.3-f9dbcfb2f6f8c63e
+
+      - name: Install OpenCodeReview 1.14.3
+        if: steps.ocr-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="f9dbcfb2f6f8c63e59ea30da58f4f80ecd0ef28443e293b21e0af79aa3fa523a"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 3 -o "$tmp/ocr.tgz" \
+            "https://registry.npmjs.org/@alibaba-group/ocr-linux-x64/-/ocr-linux-x64-1.14.3.tgz"
+          actual="$(sha256sum "$tmp/ocr.tgz" | awk '{print $1}')"
+          if [ "$actual" != "$expected" ]; then
+            echo "OpenCodeReview SHA-256 mismatch: expected $expected, got $actual" >&2
+            exit 1
+          fi
+          tar -xzf "$tmp/ocr.tgz" -C "$tmp"
+          mkdir -p ~/.cache/tsuki-ocr-cli
+          mv "$tmp/package/bin/opencodereview" ~/.cache/tsuki-ocr-cli/ocr
+          chmod 0755 ~/.cache/tsuki-ocr-cli/ocr
+
+      - name: Execute Tsuki Review
+        env:
+          TSUKI_ENVELOPE: ${{ inputs.envelope }}
+          TSUKI_APP_ID: ${{ secrets.TSUKI_APP_ID || vars.TSUKI_APP_ID }}
+          TSUKI_APP_PRIVATE_KEY: ${{ secrets.TSUKI_APP_PRIVATE_KEY }}
+          OCR_LLM_URL: ${{ secrets.OCR_LLM_URL }}
+          OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_API_KEY }}
+          OCR_LLM_MODEL: ${{ secrets.OCR_LLM_MODEL || vars.OCR_LLM_MODEL || 'group/code-review' }}
+          OCR_LLM_PROTOCOL: ${{ vars.OCR_LLM_PROTOCOL || 'openai' }}
+          OCR_LLM_EXTRA_BODY: ${{ vars.OCR_LLM_EXTRA_BODY || '{"reasoning_effort":"high"}' }}
+          OCR_LANGUAGE: ${{ vars.OCR_LANGUAGE || 'Chinese' }}
+          OCR_CONCURRENCY: ${{ vars.OCR_CONCURRENCY || '2' }}
+          OCR_EFFORT: ${{ vars.OCR_EFFORT || 'medium' }}
+          OCR_MAX_TOKENS_BUDGET: ${{ vars.OCR_MAX_TOKENS_BUDGET || '500000' }}
+          OCR_MAX_NITS: ${{ vars.OCR_MAX_NITS || '3' }}
+          OCR_LLM_TIMEOUT: ${{ vars.OCR_LLM_TIMEOUT || '600' }}
+          OCR_EXCLUDE: '**/*.pem,**/*.key,**/.env,**/.env.*,**/*.sops.*,**/secret.yaml,**/secrets.yaml'
+          OCR_ROUTE_SEVERITY_BELOW: 'low'
+        run: node scripts/run-dispatch.mjs
