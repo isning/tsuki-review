@@ -30,18 +30,18 @@ jobs:
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4
         with:
           path: ~/.cache/tsuki-ocr-cli
-          key: ocr-linux-x64-1.14.3-f9dbcfb2f6f8c63e
+          key: ocr-linux-x64-1.15.7-1368f5acfd456b48
 
-      - name: Install OpenCodeReview 1.14.3
+      - name: Install OpenCodeReview 1.15.7
         if: steps.ocr-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          expected="f9dbcfb2f6f8c63e59ea30da58f4f80ecd0ef28443e293b21e0af79aa3fa523a"
+          expected="1368f5acfd456b48fdf34029d89849310e3953c273271610e51d7fcf202f1143"
           tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          curl -fsSL --retry 3 -o "$tmp/ocr.tgz" \
-            "https://registry.npmjs.org/@alibaba-group/ocr-linux-x64/-/ocr-linux-x64-1.14.3.tgz"
+          trap 'rm -r "$tmp"' EXIT
+          curl -fsSL --retry 5 --retry-all-errors -o "$tmp/ocr.tgz" \
+            "https://registry.npmjs.org/@alibaba-group/ocr-linux-x64/-/ocr-linux-x64-1.15.7.tgz"
           actual="$(sha256sum "$tmp/ocr.tgz" | awk '{print $1}')"
           if [ "$actual" != "$expected" ]; then
             echo "OpenCodeReview SHA-256 mismatch: expected $expected, got $actual" >&2
@@ -64,7 +64,9 @@ jobs:
           OCR_LLM_EXTRA_BODY: ${{ vars.OCR_LLM_EXTRA_BODY || '{"reasoning_effort":"high"}' }}
           OCR_LANGUAGE: ${{ vars.OCR_LANGUAGE || 'Chinese' }}
           OCR_CONCURRENCY: ${{ vars.OCR_CONCURRENCY || '2' }}
-          OCR_EFFORT: ${{ vars.OCR_EFFORT || 'medium' }}
+          OCR_EFFORT: ${{ vars.OCR_EFFORT || 'high' }}
+          OCR_ANALYSIS: ${{ vars.OCR_ANALYSIS || 'true' }}
+          OCR_ANALYSIS_MAX_TOKENS_BUDGET: ${{ vars.OCR_ANALYSIS_MAX_TOKENS_BUDGET || '' }}
           OCR_MAX_TOKENS_BUDGET: ${{ vars.OCR_MAX_TOKENS_BUDGET || '' }}
           OCR_LLM_TIMEOUT: ${{ vars.OCR_LLM_TIMEOUT || '600' }}
           OCR_ROUTE_SEVERITY_BELOW: ${{ vars.OCR_ROUTE_SEVERITY_BELOW || '' }}

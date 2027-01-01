@@ -111,27 +111,70 @@ const runProcessAsync = (cmd, args, { cwd, env, maxBytes = 16 * 1024 * 1024 }) =
     });
   });
 
-// Ensure `.opencodereview/rule.json` in the checked-out PR worktree always
-// matches the trusted `base` branch (never untrusted PR head edits).
-const pinTrustedBaseRule = (workdir, baseRef) => {
+const removeWorktreeEntry = (targetPath) => {
+  try {
+    const st = fs.lstatSync(targetPath);
+    if (st.isDirectory()) {
+      fs.rmSync(targetPath, { recursive: true });
+    } else {
+      fs.unlinkSync(targetPath);
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+};
+
+const isTruthyFlag = (value) => {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  return normalized === 'true' || normalized === '1' || normalized === 'yes';
+};
+
+// Ensure the entire `.opencodereview/` tree (both `rule.json` and any referenced
+// `.md`/`.txt`/`.markdown` rule files) in the checked-out PR worktree always
+// matches the trusted `base` branch — never untrusted PR head edits or symlinks.
+export const pinTrustedBaseRule = (workdir, baseRef) => {
   const repoRuleDir = path.join(workdir, '.opencodereview');
-  const repoRulePath = path.join(repoRuleDir, 'rule.json');
-  const showRule = spawnSync('git', ['show', `origin/${baseRef}:.opencodereview/rule.json`], {
+  removeWorktreeEntry(repoRuleDir);
+
+  const lsTree = spawnSync('git', ['ls-tree', '-r', '-z', `origin/${baseRef}`, '--', '.opencodereview'], {
     cwd: workdir,
     encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'ignore'],
   });
-  if (showRule.status === 0 && showRule.stdout) {
-    fs.mkdirSync(repoRuleDir, { recursive: true });
-    fs.writeFileSync(repoRulePath, showRule.stdout);
+  if (lsTree.status === 0 && lsTree.stdout) {
+    const realWorkdir = fs.realpathSync(workdir);
+    for (const record of lsTree.stdout.split('\0')) {
+      if (!record) continue;
+      const tabIdx = record.indexOf('\t');
+      if (tabIdx < 0) continue;
+      const meta = record.slice(0, tabIdx).trim().split(/\s+/);
+      const relPath = record.slice(tabIdx + 1);
+      const [mode, type, oid] = meta;
+      if (type !== 'blob' || (mode !== '100644' && mode !== '100755')) continue;
+      if (!relPath.startsWith('.opencodereview/') || relPath.split('/').includes('..')) continue;
+      const dest = path.resolve(realWorkdir, relPath);
+      if (!dest.startsWith(realWorkdir + path.sep)) continue;
+
+      const blob = spawnSync('git', ['cat-file', 'blob', oid], {
+        cwd: workdir,
+        maxBuffer: 8 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      if (blob.status === 0 && blob.stdout) {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, blob.stdout);
+      }
+    }
+  }
+
+  const repoRulePath = path.join(repoRuleDir, 'rule.json');
+  if (fs.existsSync(repoRulePath)) {
     try {
-      return JSON.parse(showRule.stdout);
+      return JSON.parse(fs.readFileSync(repoRulePath, 'utf8'));
     } catch {
       return null;
     }
-  }
-  if (fs.existsSync(repoRulePath)) {
-    fs.unlinkSync(repoRulePath);
   }
   return null;
 };
@@ -302,6 +345,7 @@ export async function runDispatch({
     const ruleOverlayPath = path.join(scratchRoot, 'rule-overlay.json');
     const ruleOverlay = prepareRuleOverlay({
       baseRule,
+      workdir,
       env: { ...env, OCR_INSTRUCTION: instruction || '' },
       outPath: ruleOverlayPath,
     });
@@ -351,6 +395,12 @@ export async function runDispatch({
     const background = buildBackground({ title: prData.title, body: prData.body });
     if (background) reviewArgs.push('--background', background);
     if (env.OCR_EFFORT) reviewArgs.push('--effort', env.OCR_EFFORT);
+    if (isTruthyFlag(env.OCR_ANALYSIS)) {
+      reviewArgs.push('--analysis');
+      if (env.OCR_ANALYSIS_MAX_TOKENS_BUDGET && Number(env.OCR_ANALYSIS_MAX_TOKENS_BUDGET) > 0) {
+        reviewArgs.push('--analysis-max-tokens-budget', String(Number(env.OCR_ANALYSIS_MAX_TOKENS_BUDGET)));
+      }
+    }
     if (env.OCR_TASK_TIMEOUT) reviewArgs.push('--timeout', env.OCR_TASK_TIMEOUT);
     if (env.OCR_MAX_TOKENS_BUDGET && Number(env.OCR_MAX_TOKENS_BUDGET) > 0) {
       reviewArgs.push('--max-tokens-budget', String(Number(env.OCR_MAX_TOKENS_BUDGET)));

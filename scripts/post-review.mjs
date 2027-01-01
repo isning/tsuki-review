@@ -13,6 +13,9 @@ export const CHECKPOINT_PREFIX = '<!-- ocr-checkpoint:';
 export const SKIP_TEXT = 'No reviewable code changes';
 const MAX_DETAILS = 10;
 const BATCH_SIZE = 50;
+export const MAX_ANALYSIS_CHARS = 24000;
+const RULE_FILE_EXTS = new Set(['.md', '.txt', '.markdown']);
+const MAX_RULE_FILE_BYTES = 512 * 1024;
 
 const SEVERITY_RANK = { critical: 4, high: 3, medium: 2, low: 1 };
 
@@ -30,11 +33,38 @@ export function buildBackground({ title, body } = {}, limit = BACKGROUND_LIMIT) 
   return `${(boundary > 0 ? cut.slice(0, boundary) : cut).trimEnd()}…`;
 }
 
+export function looksLikeRuleFilePath(value) {
+  if (typeof value !== 'string') return false;
+  if (!value.trim() || value.includes('\n') || value.includes('\r') || value.includes(' ')) {
+    return false;
+  }
+  return RULE_FILE_EXTS.has(path.extname(value).toLowerCase());
+}
+
+const readConfinedRuleFile = (relOrAbsPath, workdir) => {
+  if (!workdir || !fs.existsSync(workdir) || path.isAbsolute(relOrAbsPath)) return '';
+  try {
+    const realRoot = fs.realpathSync(workdir);
+    const candidate = path.resolve(realRoot, relOrAbsPath);
+    if (!candidate.startsWith(realRoot + path.sep)) return '';
+    const resolved = fs.realpathSync(candidate);
+    if (!resolved.startsWith(realRoot + path.sep)) return '';
+    if (!RULE_FILE_EXTS.has(path.extname(resolved).toLowerCase())) return '';
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile() || stat.size > MAX_RULE_FILE_BYTES) return '';
+    return fs.readFileSync(resolved, 'utf8').replace(/\n+$/, '');
+  } catch {
+    return '';
+  }
+};
+
 // Build an override rule file ONLY when a per-comment `/tsuki-review <instruction>`
 // or explicit global `OCR_INCLUDE` / `OCR_EXCLUDE` override is supplied.
 // Otherwise returns null so `ocr review` natively resolves `.opencodereview/rule.json`
-// and its built-in language rules untouched.
-export function prepareRuleOverlay({ baseRule = null, env = process.env, outPath } = {}) {
+// (and any `.opencodereview/rules/*.md` files) and its built-in language rules untouched.
+// When an overlay IS written outside `workdir`, relative `.md`/`.txt`/`.markdown` rule
+// references are resolved inline against `workdir` first so `--rule` preserves them.
+export function prepareRuleOverlay({ baseRule = null, workdir = '', env = process.env, outPath } = {}) {
   const instruction = String(env.OCR_INSTRUCTION || '').trim();
   const patterns = (name) => String(env[name] || '')
     .split(',')
@@ -48,11 +78,16 @@ export function prepareRuleOverlay({ baseRule = null, env = process.env, outPath
   }
 
   const base = baseRule && typeof baseRule === 'object' ? baseRule : { rules: [] };
-  const rules = (Array.isArray(base.rules) ? base.rules : []).map((entry) => (
-    instruction && entry && typeof entry === 'object'
-      ? { ...entry, rule: [entry.rule, instruction].filter(Boolean).join('\n\n') }
-      : entry
-  ));
+  const rules = (Array.isArray(base.rules) ? base.rules : []).map((entry) => {
+    if (!entry || typeof entry !== 'object') return entry;
+    const rawRule = typeof entry.rule === 'string' && workdir && looksLikeRuleFilePath(entry.rule)
+      ? readConfinedRuleFile(entry.rule, workdir)
+      : entry.rule;
+    if (!instruction) {
+      return rawRule === entry.rule ? entry : { ...entry, rule: rawRule };
+    }
+    return { ...entry, rule: [rawRule, instruction].filter(Boolean).join('\n\n') };
+  });
   if (instruction) {
     rules.push({ path: '**/*', merge_system_rule: true, rule: instruction });
   }
@@ -176,12 +211,24 @@ export const overlaps = (a, b) => {
 export const filterIncremental = (comments, existing) =>
   comments.filter((comment) => !existing.some((previous) => overlaps(comment, previous)));
 
+export function clipAnalysis(markdown, limit = MAX_ANALYSIS_CHARS) {
+  const text = typeof markdown === 'string' ? markdown.trim() : '';
+  if (!text) return '';
+  if (text.length <= limit) return text;
+  const cut = text.slice(0, limit);
+  const lineBreak = cut.lastIndexOf('\n');
+  const clipped = (lineBreak > limit * 0.6 ? cut.slice(0, lineBreak) : cut).trimEnd();
+  return `${clipped}\n\n…*(truncated)*`;
+}
+
 export const buildSummary = ({
   data, posted, total, unplaced, summaryOnly, checkpoint,
 }) => {
   const summary = data.summary || {};
   const model = data.llm?.model || '';
   const skipped = /no items were selected/i.test(String(data.message || ''));
+  const analysis = clipAnalysis(data.analysis);
+  const analysisTokens = Number(data.analysis_meta?.usage?.total_tokens || 0);
   const lines = [
     MARKER,
     '### 🌙 Tsuki Review',
@@ -201,12 +248,26 @@ export const buildSummary = ({
       + `${summaryOnly.length ? `, ${summaryOnly.length} in summary` : ''}).`,
     );
   }
-  if (model && !skipped) {
+  if (model && (!skipped || analysis)) {
     const cached = Number(summary.cache_read_tokens || 0);
+    const tokenPart = analysisTokens > 0
+      ? `${summary.total_tokens ?? 0} review${cached ? ` (${cached} cached)` : ''} + ${analysisTokens} analysis tokens`
+      : `${summary.total_tokens ?? '?'} tokens${cached ? ` (${cached} cached)` : ''}`;
     lines.push(
       '',
-      `<sub>model \`${model}\` · ${summary.total_tokens ?? '?'} tokens`
-      + `${cached ? ` (${cached} cached)` : ''} · ${summary.elapsed ?? '?'}</sub>`,
+      `<sub>model \`${model}\` · ${tokenPart} · ${summary.elapsed ?? '?'}</sub>`,
+    );
+  }
+  if (analysis) {
+    const analysisPartial = data.analysis_meta?.declared_completion === 'partial'
+      || data.analysis_meta?.status === 'partial';
+    lines.push(
+      '',
+      `<details open><summary>Architecture & Behavior Impact${analysisPartial ? ' (partial)' : ''}</summary>`,
+      '',
+      analysis,
+      '',
+      '</details>',
     );
   }
   const incomplete = Array.isArray(data.manifest?.coverage?.failed)
@@ -535,18 +596,19 @@ export async function publishReviewResult({
     },
   });
 
+  const hasAnalysis = Boolean(typeof data.analysis === 'string' && data.analysis.trim());
   await completeCheckRun({
     api,
     token,
     repo,
     checkRunId,
-    conclusion: skipped ? 'skipped' : 'success',
+    conclusion: skipped && !hasAnalysis ? 'skipped' : 'success',
     title: skipped
-      ? SKIP_TEXT
+      ? (hasAnalysis ? 'Architecture & behavior impact reviewed' : SKIP_TEXT)
       : `Reviewed ${data.summary?.files_reviewed ?? '?'} file(s): ${findings.length} finding(s) (${posted} inline)`,
     summary: renderedSummary,
     silent,
   });
 
-  return { posted, total: findings.length, skipped };
+  return { posted, total: findings.length, skipped: skipped && !hasAnalysis };
 }

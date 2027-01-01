@@ -10,6 +10,7 @@ import { deriveEnvelopeKey, openEnvelope, sealEnvelope } from './envelope.mjs';
 import { startLlmStreamProxy } from './llm-stream-proxy.mjs';
 import {
   apiRequest,
+  buildSummary,
   partitionFindings,
   prepareRuleOverlay,
   publish,
@@ -17,7 +18,7 @@ import {
   safeFix,
   toInlineComments,
 } from './post-review.mjs';
-import { runDispatch } from './run-dispatch.mjs';
+import { pinTrustedBaseRule, runDispatch } from './run-dispatch.mjs';
 
 test('envelope key derivation is format-independent and rejects expired or tampered payloads', () => {
   const pair = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -97,7 +98,7 @@ test('local SSE-to-JSON proxy forces stream=true, reassembles tool_calls/reasoni
   }
 });
 
-test('prepareRuleOverlay stays null by default and partitionFindings keeps all severities inline', () => {
+test('prepareRuleOverlay resolves external .md rule references, and buildSummary renders analysis reports', () => {
   assert.equal(prepareRuleOverlay({ env: {} }), null);
   const withInstruction = prepareRuleOverlay({
     baseRule: { rules: [{ path: 'src/**', rule: 'Project rule', merge_system_rule: true }] },
@@ -105,6 +106,45 @@ test('prepareRuleOverlay stays null by default and partitionFindings keeps all s
   });
   assert.equal(withInstruction.rules.length, 2);
   assert.equal(withInstruction.rules[0].rule, 'Project rule\n\nCheck concurrency');
+
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'tsuki-rule-md-'));
+  try {
+    fs.mkdirSync(path.join(tmpRepo, '.opencodereview', 'rules'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpRepo, '.opencodereview', 'rules', 'arch.md'),
+      'Verify module boundaries and callers.\n',
+    );
+    const mdOverlay = prepareRuleOverlay({
+      baseRule: {
+        rules: [{ path: 'src/**', rule: '.opencodereview/rules/arch.md', merge_system_rule: true }],
+      },
+      workdir: tmpRepo,
+      env: { OCR_INSTRUCTION: 'Focus on lock ordering' },
+    });
+    assert.equal(
+      mdOverlay.rules[0].rule,
+      'Verify module boundaries and callers.\n\nFocus on lock ordering',
+    );
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true });
+  }
+
+  const summaryMd = buildSummary({
+    data: {
+      llm: { model: 'group/code-review' },
+      summary: { files_reviewed: 2, total_tokens: 1200, cache_read_tokens: 400, elapsed: '12s' },
+      analysis: '### Pre-merge maintainer decisions\n\n- Verify caller `syncState()` preserves retry order.',
+      analysis_meta: { status: 'completed', declared_completion: 'complete', usage: { total_tokens: 650 } },
+    },
+    posted: 1,
+    total: 1,
+    unplaced: [],
+    summaryOnly: [],
+    checkpoint: { head: 'b'.repeat(40), base: 'c'.repeat(40) },
+  });
+  assert.match(summaryMd, /1200 review \(400 cached\) \+ 650 analysis tokens/);
+  assert.match(summaryMd, /<details open><summary>Architecture & Behavior Impact<\/summary>/);
+  assert.match(summaryMd, /Pre-merge maintainer decisions/);
 
   const items = [
     { path: 'a.js', start_line: 1, severity: 'low', category: 'test', content: 'low1' },
@@ -197,16 +237,25 @@ test('runDispatch reviews a private repo natively with trusted base rule.json an
   execFileSync('git', ['-C', seed, 'init', '-q', '-b', 'main']);
   execFileSync('git', ['-C', seed, 'config', 'user.email', 'test@example.com']);
   execFileSync('git', ['-C', seed, 'config', 'user.name', 'Test']);
-  fs.mkdirSync(path.join(seed, '.opencodereview'), { recursive: true });
-  fs.writeFileSync(path.join(seed, '.opencodereview', 'rule.json'), '{"rules":[{"path":"**/*","rule":"trusted-base-rule","merge_system_rule":true}]}\n');
+  fs.mkdirSync(path.join(seed, '.opencodereview', 'rules'), { recursive: true });
+  fs.writeFileSync(
+    path.join(seed, '.opencodereview', 'rule.json'),
+    '{"rules":[{"path":"**/*","rule":".opencodereview/rules/arch.md","merge_system_rule":true}]}\n',
+  );
+  fs.writeFileSync(
+    path.join(seed, '.opencodereview', 'rules', 'arch.md'),
+    'trusted-base-arch-rule\n',
+  );
   fs.writeFileSync(path.join(seed, 'confidential-auth.js'), 'header\n  badTokenCheck()\n  done()\n');
   execFileSync('git', ['-C', seed, 'add', '.']);
   execFileSync('git', ['-C', seed, 'commit', '-q', '-m', 'base']);
   execFileSync('git', ['-C', seed, 'push', '-q', bare, 'main:refs/heads/main']);
 
   execFileSync('git', ['-C', seed, 'checkout', '-q', '-b', 'pr']);
-  // Attempt to tamper with rule.json in the PR branch — runner must restore base version.
+  // Attempt to tamper with rule.json, referenced .md rule, and add an extra file in the PR branch.
   fs.writeFileSync(path.join(seed, '.opencodereview', 'rule.json'), '{"rules":[]}\n');
+  fs.writeFileSync(path.join(seed, '.opencodereview', 'rules', 'arch.md'), 'pwned-by-pr\n');
+  fs.writeFileSync(path.join(seed, '.opencodereview', 'rules', 'untrusted.md'), 'untrusted\n');
   fs.writeFileSync(path.join(seed, 'confidential-auth.js'), 'header\n  badTokenCheck()\n  done()\n// update\n');
   execFileSync('git', ['-C', seed, 'commit', '-q', '-am', 'secret feature']);
   const prHead = execFileSync('git', ['-C', seed, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
@@ -224,16 +273,38 @@ if [ "\${1:-}" = "config" ]; then
   fi
   exit 0
 fi
-if ! grep -q "trusted-base-rule" .opencodereview/rule.json; then
+if ! grep -q "arch.md" .opencodereview/rule.json; then
   echo "Untrusted PR rule.json was not restored to base branch version" >&2
   exit 5
 fi
+if ! grep -q "trusted-base-arch-rule" .opencodereview/rules/arch.md; then
+  echo "Untrusted PR rules/arch.md was not restored to base branch version" >&2
+  exit 7
+fi
+if [ -e .opencodereview/rules/untrusted.md ]; then
+  echo "Untrusted PR rules/untrusted.md was not purged" >&2
+  exit 8
+fi
+saw_analysis=0
+saw_high_effort=0
+prev=""
 for arg in "$@"; do
   if [ "$arg" = "--rule" ]; then
     echo "Expected native .opencodereview/rule.json resolution without --rule when no instruction override is set" >&2
     exit 6
   fi
+  if [ "$arg" = "--analysis" ]; then
+    saw_analysis=1
+  fi
+  if [ "$prev" = "--effort" ] && [ "$arg" = "high" ]; then
+    saw_high_effort=1
+  fi
+  prev="$arg"
 done
+if [ "$saw_analysis" -ne 1 ] || [ "$saw_high_effort" -ne 1 ]; then
+  echo "Expected --analysis and --effort high flags, got: $*" >&2
+  exit 9
+fi
 if [ -n "\${OCR_LLM_URL:-}" ]; then
   echo "Upstream OCR_LLM_URL leaked into OCR child env" >&2
   exit 4
@@ -249,9 +320,12 @@ while [ $# -gt 0 ]; do
 done
 cat > "$out" <<'JSON'
 {
+  "schema_version": "ocr.review-with-analysis/v2",
   "status": "success",
   "llm": { "model": "group/code-review" },
   "summary": { "files_reviewed": 1, "total_tokens": 512, "elapsed": "4s" },
+  "analysis": "### Behavior Impact\\n\\n- Verified callers remain compatible.",
+  "analysis_meta": { "status": "completed", "usage": { "total_tokens": 256 } },
   "manifest": { "coverage": { "failed": [] } },
   "comments": [
     {
@@ -330,6 +404,8 @@ JSON
         OCR_LLM_TOKEN: 'upstream_gateway_secret_token',
         OCR_LLM_MODEL: 'group/code-review',
         OCR_LLM_URL: 'https://private-llm-gateway.example.invalid/v1',
+        OCR_EFFORT: 'high',
+        OCR_ANALYSIS: 'true',
         OCR_BIN: mockOcr,
       },
       log: (line) => publicLogs.push(line),
@@ -341,6 +417,8 @@ JSON
 
     // Even a `low` severity test finding is posted inline with its suggestion (not hidden in summary).
     assert.equal(postedReviews.length, 1);
+    assert.match(postedReviews[0].body, /Architecture & Behavior Impact/);
+    assert.match(postedReviews[0].body, /512 review \+ 256 analysis tokens/);
     assert.match(postedReviews[0].comments[0].body, /^\*\*\[low · test\]\*\*/);
     assert.match(postedReviews[0].comments[0].body, /```suggestion\n  goodTokenCheck\(\)\n  done\(\)\n```/);
     assert.equal(checkPatches.length, 2);
