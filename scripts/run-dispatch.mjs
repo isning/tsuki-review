@@ -85,7 +85,9 @@ const runGit = (cwd, args, secrets = []) => {
   }
 };
 
-const runProcessAsync = (cmd, args, { cwd, env, maxBytes = 16 * 1024 * 1024 }) =>
+const TOKEN_REFRESH_AGE_MS = 40 * 60 * 1000;
+
+const runProcessAsync = (cmd, args, { cwd, env, signal, maxBytes = 16 * 1024 * 1024 }) =>
   new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
       cwd,
@@ -94,6 +96,18 @@ const runProcessAsync = (cmd, args, { cwd, env, maxBytes = 16 * 1024 * 1024 }) =
     });
     const errChunks = [];
     let errBytes = 0;
+    let abortedSignal = null;
+    const onAbort = () => {
+      abortedSignal = signal?.reason || 'SIGTERM';
+      child.kill('SIGTERM');
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
     child.stdout.resume();
     child.stderr.on('data', (chunk) => {
       if (errBytes < maxBytes) {
@@ -102,10 +116,15 @@ const runProcessAsync = (cmd, args, { cwd, env, maxBytes = 16 * 1024 * 1024 }) =
         errBytes += slice.length;
       }
     });
-    child.on('error', reject);
-    child.on('close', (status) => {
+    child.on('error', (err) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+    child.on('close', (status, termSignal) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
       resolve({
         status,
+        signal: abortedSignal || termSignal || null,
         stderr: Buffer.concat(errChunks).toString('utf8'),
       });
     });
@@ -183,6 +202,8 @@ export async function runDispatch({
   env = process.env,
   log = (msg) => console.error(msg),
   maskOut = (line) => console.log(line),
+  nowMs = () => Date.now(),
+  signal,
 } = {}) {
   const api = env.GITHUB_API_URL || DEFAULT_API;
   const gitBaseUrl = (env.GIT_BASE_URL || 'https://github.com').replace(/\/$/, '');
@@ -218,8 +239,35 @@ export async function runDispatch({
     if (instruction) emitMask(maskOut, instruction);
   }
 
-  const token = await mintRepoToken({ api, appId, privateKeyPem, repo });
+  let token = await mintRepoToken({ api, appId, privateKeyPem, repo });
+  let tokenMintedAt = nowMs();
+  const knownSecrets = [token, llmToken, llmUrl];
   emitMask(maskOut, token);
+
+  const ensureFreshToken = async () => {
+    if (nowMs() - tokenMintedAt < TOKEN_REFRESH_AGE_MS) {
+      return token;
+    }
+    const refreshed = await mintRepoToken({ api, appId, privateKeyPem, repo });
+    token = refreshed;
+    tokenMintedAt = nowMs();
+    knownSecrets.push(refreshed);
+    emitMask(maskOut, refreshed);
+    return token;
+  };
+
+  const procAbort = new AbortController();
+  const forwardCancel = (sigName) => {
+    if (!procAbort.signal.aborted) procAbort.abort(sigName);
+  };
+  const onSigInt = () => forwardCancel('SIGINT');
+  const onSigTerm = () => forwardCancel('SIGTERM');
+  process.once('SIGINT', onSigInt);
+  process.once('SIGTERM', onSigTerm);
+  if (signal) {
+    if (signal.aborted) forwardCancel(signal.reason || 'ABORT');
+    else signal.addEventListener('abort', () => forwardCancel(signal.reason || 'ABORT'), { once: true });
+  }
 
   let activeCheckId = payload.checkRunId ? String(payload.checkRunId) : null;
   const scratchRoot = fs.mkdtempSync(path.join(env.RUNNER_TEMP || os.tmpdir(), 'tsuki-run-'));
@@ -401,7 +449,9 @@ export async function runDispatch({
         reviewArgs.push('--analysis-max-tokens-budget', String(Number(env.OCR_ANALYSIS_MAX_TOKENS_BUDGET)));
       }
     }
-    if (env.OCR_TASK_TIMEOUT) reviewArgs.push('--timeout', env.OCR_TASK_TIMEOUT);
+    if (env.OCR_TASK_TIMEOUT !== undefined && String(env.OCR_TASK_TIMEOUT).trim() !== '') {
+      reviewArgs.push('--timeout', String(env.OCR_TASK_TIMEOUT).trim());
+    }
     if (env.OCR_MAX_TOKENS_BUDGET && Number(env.OCR_MAX_TOKENS_BUDGET) > 0) {
       reviewArgs.push('--max-tokens-budget', String(Number(env.OCR_MAX_TOKENS_BUDGET)));
     }
@@ -412,18 +462,26 @@ export async function runDispatch({
     let runRes = await runProcessAsync(ocrBin, reviewArgs, {
       cwd: workdir,
       env: ocrEnv,
+      signal: procAbort.signal,
     });
+    if (procAbort.signal.aborted) {
+      throw new Error(`Review workflow cancelled (${procAbort.signal.reason || runRes.signal || 'signal'})`);
+    }
     if ((runRes.status !== 0 || !fs.existsSync(resultPath) || fs.statSync(resultPath).size === 0)
         && env.OCR_LLM_FALLBACK_MODEL) {
       ocrConfig('llm.model', env.OCR_LLM_FALLBACK_MODEL);
       runRes = await runProcessAsync(ocrBin, reviewArgs, {
         cwd: workdir,
         env: ocrEnv,
+        signal: procAbort.signal,
       });
+      if (procAbort.signal.aborted) {
+        throw new Error(`Review workflow cancelled (${procAbort.signal.reason || runRes.signal || 'signal'})`);
+      }
     }
 
     if (!fs.existsSync(resultPath) || fs.statSync(resultPath).size === 0) {
-      const stderrTail = redactSecrets(runRes.stderr || '', [token, llmToken, llmUrl])
+      const stderrTail = redactSecrets(runRes.stderr || '', knownSecrets)
         .trim()
         .split('\n')
         .slice(-12)
@@ -431,11 +489,13 @@ export async function runDispatch({
       throw new Error(`OpenCodeReview produced no result JSON (rc=${runRes.status ?? 1})${stderrTail ? `:\n${stderrTail}` : ''}`);
     }
 
+    // Installation tokens expire after 60 minutes; mint a fresh token if this run exceeded 40m.
+    const publishToken = await ensureFreshToken();
     say('[tsuki] stage=publish', `[tsuki] publishing review to ${repo}#${pr}`);
     const data = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
     const published = await publishReviewResult({
       api,
-      token,
+      token: publishToken,
       repo,
       pr,
       sha: head,
@@ -451,15 +511,19 @@ export async function runDispatch({
     say('[tsuki] completed', `[tsuki] published review for ${repo}#${pr} (${published.posted} inline / ${published.total} total)`);
     return { status: published.skipped ? 'skipped' : 'success', ...published };
   } catch (err) {
-    const cleanErr = redactSecrets(err?.message || String(err), [token, llmToken, llmUrl]);
-    const cancelled = /closed or head changed/i.test(cleanErr);
+    const cleanErr = redactSecrets(err?.message || String(err), knownSecrets);
+    const cancelled = /closed or head changed|workflow cancelled/i.test(cleanErr);
+    let checkToken = token;
+    try {
+      checkToken = await ensureFreshToken();
+    } catch { /* best-effort token refresh during error cleanup */ }
     await completeCheckRun({
       api,
-      token,
+      token: checkToken,
       repo,
       checkRunId: activeCheckId,
       conclusion: cancelled ? 'cancelled' : 'failure',
-      title: cancelled ? 'PR updated or closed before review finished' : 'Tsuki Review failed',
+      title: cancelled ? 'Tsuki Review cancelled or PR updated' : 'Tsuki Review failed',
       summary: `\`\`\`text\n${cleanErr.slice(0, 8000)}\n\`\`\``,
       silent,
     });
@@ -470,6 +534,8 @@ export async function runDispatch({
     log(`[tsuki] review failed: ${cleanErr}`);
     throw err;
   } finally {
+    process.removeListener('SIGINT', onSigInt);
+    process.removeListener('SIGTERM', onSigTerm);
     if (streamProxy) await streamProxy.close().catch(() => {});
     fs.rmSync(scratchRoot, { recursive: true });
   }

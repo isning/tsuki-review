@@ -15,7 +15,7 @@ permissions:
 jobs:
   review:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 360
     steps:
       - name: Checkout runner scripts
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
@@ -68,7 +68,8 @@ jobs:
           OCR_ANALYSIS: ${{ vars.OCR_ANALYSIS || 'true' }}
           OCR_ANALYSIS_MAX_TOKENS_BUDGET: ${{ vars.OCR_ANALYSIS_MAX_TOKENS_BUDGET || '' }}
           OCR_MAX_TOKENS_BUDGET: ${{ vars.OCR_MAX_TOKENS_BUDGET || '' }}
-          OCR_LLM_TIMEOUT: ${{ vars.OCR_LLM_TIMEOUT || '600' }}
+          OCR_TASK_TIMEOUT: ${{ vars.OCR_TASK_TIMEOUT || '0' }}
+          OCR_LLM_TIMEOUT: ${{ vars.OCR_LLM_TIMEOUT || '3600' }}
           OCR_ROUTE_SEVERITY_BELOW: ${{ vars.OCR_ROUTE_SEVERITY_BELOW || '' }}
           OCR_ROUTE_CATEGORIES: ${{ vars.OCR_ROUTE_CATEGORIES || '' }}
           OCR_INCLUDE: ${{ vars.OCR_INCLUDE || '' }}

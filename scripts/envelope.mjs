@@ -18,7 +18,7 @@ export function sealEnvelope(payload, key) {
   return `v1.${iv.toString('base64url')}.${encrypted.toString('base64url')}.${tag.toString('base64url')}`;
 }
 
-export function openEnvelope(envelope, key, { maxAgeSec = 7200, nowSec = Math.floor(Date.now() / 1000) } = {}) {
+export function openEnvelope(envelope, key, { maxAgeSec = 25200, nowSec = Math.floor(Date.now() / 1000) } = {}) {
   const parts = String(envelope || '').trim().split('.');
   if (parts.length !== 4 || parts[0] !== 'v1') {
     throw new Error('Invalid dispatch envelope version');

@@ -37,7 +37,8 @@ Optional Repository Variables: `OCR_LLM_PROTOCOL` (`openai`),
 `OCR_LLM_EXTRA_BODY` (`{"reasoning_effort":"high"}`), `OCR_LANGUAGE` (`Chinese`),
 `OCR_CONCURRENCY` (`2`), `OCR_EFFORT` (`high`), `OCR_ANALYSIS` (`true`),
 `OCR_ANALYSIS_MAX_TOKENS_BUDGET` (unlimited by default), `OCR_MAX_TOKENS_BUDGET` (unlimited by default),
-`OCR_LLM_TIMEOUT` (`600`), `OCR_ROUTE_SEVERITY_BELOW` (`""`), `OCR_ROUTE_CATEGORIES` (`""`),
+`OCR_TASK_TIMEOUT` (`0`, unlimited per-subtask timeout within the 360-minute Actions job maximum),
+`OCR_LLM_TIMEOUT` (`3600`), `OCR_ROUTE_SEVERITY_BELOW` (`""`), `OCR_ROUTE_CATEGORIES` (`""`),
 `OCR_INCLUDE` (`""`), `OCR_EXCLUDE` (`""`).
 
 ## Required GitHub App Permissions (`tsukiassistant`)

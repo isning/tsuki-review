@@ -287,6 +287,7 @@ if [ -e .opencodereview/rules/untrusted.md ]; then
 fi
 saw_analysis=0
 saw_high_effort=0
+saw_zero_timeout=0
 prev=""
 for arg in "$@"; do
   if [ "$arg" = "--rule" ]; then
@@ -299,10 +300,13 @@ for arg in "$@"; do
   if [ "$prev" = "--effort" ] && [ "$arg" = "high" ]; then
     saw_high_effort=1
   fi
+  if [ "$prev" = "--timeout" ] && [ "$arg" = "0" ]; then
+    saw_zero_timeout=1
+  fi
   prev="$arg"
 done
-if [ "$saw_analysis" -ne 1 ] || [ "$saw_high_effort" -ne 1 ]; then
-  echo "Expected --analysis and --effort high flags, got: $*" >&2
+if [ "$saw_analysis" -ne 1 ] || [ "$saw_high_effort" -ne 1 ] || [ "$saw_zero_timeout" -ne 1 ]; then
+  echo "Expected --analysis, --effort high, and --timeout 0 flags, got: $*" >&2
   exit 9
 fi
 if [ -n "\${OCR_LLM_URL:-}" ]; then
@@ -362,10 +366,14 @@ JSON
   const postedReviews = [];
   const checkPatches = [];
 
+  let tokenMintCount = 0;
+  let fakeClockMs = 1_000_000;
+
   t.mock.method(globalThis, 'fetch', async (url, opts = {}) => {
     if (url.endsWith('/repos/isning/ultra-secret-repo/installation')) return Response.json({ id: 99 });
     if (url.endsWith('/app/installations/99/access_tokens')) {
-      return Response.json({ token: 'ghs_ephemeral_secret_token' });
+      tokenMintCount += 1;
+      return Response.json({ token: `ghs_ephemeral_secret_token_${tokenMintCount}` });
     }
     if (url.endsWith('/repos/isning/ultra-secret-repo/pulls/42') && !opts.method) {
       return Response.json({
@@ -382,7 +390,12 @@ JSON
       return Response.json({ id: 12 });
     }
     if (url.endsWith('/check-runs/888') && opts.method === 'PATCH') {
-      checkPatches.push(JSON.parse(opts.body));
+      const body = JSON.parse(opts.body);
+      checkPatches.push(body);
+      if (body.status === 'in_progress') {
+        // Simulate >45m elapsed while OpenCodeReview runs so publish refreshes the 1h installation token.
+        fakeClockMs += 45 * 60 * 1000;
+      }
       return Response.json({ id: 888 });
     }
     throw new Error(`Unexpected fetch: ${opts.method || 'GET'} ${url}`);
@@ -406,14 +419,17 @@ JSON
         OCR_LLM_URL: 'https://private-llm-gateway.example.invalid/v1',
         OCR_EFFORT: 'high',
         OCR_ANALYSIS: 'true',
+        OCR_TASK_TIMEOUT: '0',
         OCR_BIN: mockOcr,
       },
       log: (line) => publicLogs.push(line),
       maskOut: (line) => maskLines.push(line),
+      nowMs: () => fakeClockMs,
     });
 
     assert.equal(res.status, 'success');
     assert.equal(res.posted, 1);
+    assert.equal(tokenMintCount, 2);
 
     // Even a `low` severity test finding is posted inline with its suggestion (not hidden in summary).
     assert.equal(postedReviews.length, 1);
@@ -434,7 +450,8 @@ JSON
       'goodTokenCheck',
       prHead,
       prHead.slice(0, 7),
-      'ghs_ephemeral_secret_token',
+      'ghs_ephemeral_secret_token_1',
+      'ghs_ephemeral_secret_token_2',
       'upstream_gateway_secret_token',
       'private-llm-gateway.example.invalid',
     ]) {

@@ -9,6 +9,7 @@
 
 import crypto from 'node:crypto';
 import http from 'node:http';
+import https from 'node:https';
 
 const HOP_BY_HOP = new Set([
   'connection',
@@ -243,6 +244,64 @@ export async function consumeChatCompletionSse(stream, fallbackModel = '') {
   return { ok: true, status: 200, body: completion };
 }
 
+function openUpstreamRequest(targetUrl, { method = 'POST', headers = {}, body, signal }) {
+  const url = new URL(targetUrl);
+  const transport = url.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(Object.assign(new Error('Upstream request aborted'), { name: 'AbortError' }));
+      return;
+    }
+
+    const reqHeaders = { ...headers };
+    if (body !== undefined && reqHeaders['content-length'] === undefined && reqHeaders['Content-Length'] === undefined) {
+      reqHeaders['content-length'] = String(Buffer.byteLength(body));
+    }
+
+    const upstreamReq = transport.request(url, {
+      method,
+      headers: reqHeaders,
+      timeout: 0,
+    }, (upstreamRes) => {
+      upstreamRes.setTimeout(0);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      const onStreamAbort = () => upstreamRes.destroy();
+      if (signal) {
+        signal.addEventListener('abort', onStreamAbort, { once: true });
+        upstreamRes.once('close', () => signal.removeEventListener('abort', onStreamAbort));
+      }
+      resolve(upstreamRes);
+    });
+
+    const onAbort = () => {
+      upstreamReq.destroy(Object.assign(new Error('Upstream request aborted'), { name: 'AbortError' }));
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    upstreamReq.setTimeout(0);
+    upstreamReq.once('error', (err) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+
+    if (body !== undefined) {
+      upstreamReq.end(body);
+    } else {
+      upstreamReq.end();
+    }
+  });
+}
+
+const collectStreamBuffer = async (stream) => {
+  const chunks = [];
+  for await (const chunk of stream) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
+};
+
 export async function startLlmStreamProxy({ upstreamUrl }) {
   const parsedUpstream = new URL(upstreamUrl);
   const basePath = parsedUpstream.pathname.replace(/\/+$/, '');
@@ -256,6 +315,8 @@ export async function startLlmStreamProxy({ upstreamUrl }) {
   };
 
   const server = http.createServer(async (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
     const abort = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) abort.abort();
@@ -305,38 +366,44 @@ export async function startLlmStreamProxy({ upstreamUrl }) {
         };
         headers['accept'] = 'text/event-stream, application/json';
 
-        const upstreamRes = await fetch(targetUrl, {
+        const upstreamRes = await openUpstreamRequest(targetUrl, {
           method: 'POST',
           headers,
-          body: JSON.stringify(streamReq),
+          body: Buffer.from(JSON.stringify(streamReq), 'utf8'),
           signal: abort.signal,
         });
 
-        const contentType = String(upstreamRes.headers.get('content-type') || '').toLowerCase();
-        if (!upstreamRes.ok || !contentType.includes('text/event-stream') || !upstreamRes.body) {
-          const buf = Buffer.from(await upstreamRes.arrayBuffer());
-          res.writeHead(upstreamRes.status, {
-            'Content-Type': upstreamRes.headers.get('content-type') || 'application/json',
+        const statusCode = upstreamRes.statusCode || 502;
+        const rawContentType = upstreamRes.headers['content-type'];
+        const contentTypeHeader = Array.isArray(rawContentType) ? rawContentType.join(', ') : (rawContentType || '');
+        const contentType = contentTypeHeader.toLowerCase();
+        if (statusCode < 200 || statusCode >= 300 || !contentType.includes('text/event-stream')) {
+          const buf = await collectStreamBuffer(upstreamRes);
+          res.writeHead(statusCode, {
+            'Content-Type': contentTypeHeader || 'application/json',
           });
           res.end(buf);
           return;
         }
 
-        const assembled = await consumeChatCompletionSse(upstreamRes.body, parsedReq.model || '');
+        const assembled = await consumeChatCompletionSse(upstreamRes, parsedReq.model || '');
         res.writeHead(assembled.status, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify(assembled.body));
         return;
       }
 
-      const upstreamRes = await fetch(targetUrl, {
-        method: req.method || 'GET',
+      const method = (req.method || 'GET').toUpperCase();
+      const upstreamRes = await openUpstreamRequest(targetUrl, {
+        method,
         headers,
-        body: ['GET', 'HEAD'].includes((req.method || 'GET').toUpperCase()) ? undefined : rawBody,
+        body: ['GET', 'HEAD'].includes(method) ? undefined : rawBody,
         signal: abort.signal,
       });
-      const buf = Buffer.from(await upstreamRes.arrayBuffer());
-      res.writeHead(upstreamRes.status, {
-        'Content-Type': upstreamRes.headers.get('content-type') || 'application/octet-stream',
+      const buf = await collectStreamBuffer(upstreamRes);
+      const rawContentType = upstreamRes.headers['content-type'];
+      const contentTypeHeader = Array.isArray(rawContentType) ? rawContentType.join(', ') : (rawContentType || '');
+      res.writeHead(upstreamRes.statusCode || 502, {
+        'Content-Type': contentTypeHeader || 'application/octet-stream',
       });
       res.end(buf);
     } catch (err) {
@@ -351,6 +418,11 @@ export async function startLlmStreamProxy({ upstreamUrl }) {
       }));
     }
   });
+
+  server.timeout = 0;
+  server.headersTimeout = 0;
+  server.requestTimeout = 0;
+  server.keepAliveTimeout = 0;
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);
